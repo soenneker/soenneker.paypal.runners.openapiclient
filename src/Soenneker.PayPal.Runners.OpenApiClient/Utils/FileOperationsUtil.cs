@@ -18,7 +18,7 @@ using Soenneker.Kiota.Util.Abstract;
 using Soenneker.Utils.Directory.Abstract;
 using Soenneker.Utils.File.Abstract;
 using System.Collections.Generic;
-using System.Text.Json.Nodes;
+using System.Text.Json;
 using Soenneker.Utils.Yaml.Abstract;
 
 namespace Soenneker.PayPal.Runners.OpenApiClient.Utils;
@@ -77,13 +77,17 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
 
         string[] sourceFiles = Directory.EnumerateFiles(specsDirectory, "*", new EnumerationOptions
             { RecurseSubdirectories = true, IgnoreInaccessible = false, AttributesToSkip = FileAttributes.ReparsePoint })
-            .Where(file => Path.GetExtension(file).ToLowerInvariant() is ".json" or ".yaml" or ".yml").ToArray();
-        foreach (string sourceFile in sourceFiles.Where(file => !file.EndsWith(".json", StringComparison.OrdinalIgnoreCase)))
-            await _yamlUtil.SaveAsJson(sourceFile, sourceFile, true, cancellationToken);
+            .Where(static file => file.EndsWith(".json", StringComparison.OrdinalIgnoreCase) ||
+                file.EndsWith(".yaml", StringComparison.OrdinalIgnoreCase) || file.EndsWith(".yml", StringComparison.OrdinalIgnoreCase)).ToArray();
         foreach (string sourceFile in sourceFiles)
         {
-            JsonNode? document = JsonNode.Parse(await _fileUtil.Read(sourceFile, log: false, cancellationToken));
-            if (document is JsonObject root && (root.ContainsKey("openapi") || root.ContainsKey("swagger")))
+            if (!sourceFile.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                await _yamlUtil.SaveAsJson(sourceFile, sourceFile, true, cancellationToken);
+        }
+
+        foreach (string sourceFile in sourceFiles)
+        {
+            if (await IsOpenApiDocument(sourceFile, cancellationToken))
                 await _openApiFixer.Fix(sourceFile, sourceFile, cancellationToken).NoSync();
         }
 
@@ -179,9 +183,8 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
             {
                 try
                 {
-                    List<string> dirFiles = await _directoryUtil.GetFilesByExtension(dir, "", false, cancellationToken);
-                    List<string> subDirs = await _directoryUtil.GetAllDirectories(dir, cancellationToken);
-                    if (dirFiles.Count == 0 && subDirs.Count == 0)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!System.IO.Directory.EnumerateFileSystemEntries(dir).Any())
                     {
                         await _directoryUtil.Delete(dir, cancellationToken);
                         if (_logger.IsEnabled(LogLevel.Information))
@@ -198,6 +201,19 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         {
             _logger.LogError(ex, "An error occurred while cleaning the directory: {DirectoryPath}", directoryPath);
         }
+    }
+
+    private async ValueTask<bool> IsOpenApiDocument(string path, CancellationToken cancellationToken)
+    {
+        await using FileStream stream = _fileUtil.OpenRead(path, log: false);
+        int first = stream.ReadByte();
+        stream.Position = 0;
+        // Retain StreamReader's UTF-16 and UTF-32 BOM support for non-UTF-8 specifications.
+        using JsonDocument document = first is 0xff or 0xfe or 0
+            ? JsonDocument.Parse(await _fileUtil.Read(path, log: false, cancellationToken))
+            : await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
+        JsonElement root = document.RootElement;
+        return root.ValueKind == JsonValueKind.Object && (root.TryGetProperty("openapi"u8, out _) || root.TryGetProperty("swagger"u8, out _));
     }
 
     private async ValueTask BuildAndPush(string gitDirectory, CancellationToken cancellationToken)
