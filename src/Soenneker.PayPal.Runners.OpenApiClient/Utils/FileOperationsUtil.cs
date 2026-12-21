@@ -26,6 +26,11 @@ namespace Soenneker.PayPal.Runners.OpenApiClient.Utils;
 ///<inheritdoc cref="IFileOperationsUtil"/>
 public sealed class FileOperationsUtil : IFileOperationsUtil
 {
+    private static readonly Action<ILogger, string, Exception?> _fileDeleted =
+        LoggerMessage.Define<string>(LogLevel.Information, default, "Deleted file: {FilePath}");
+    private static readonly Action<ILogger, string, Exception?> _directoryDeleted =
+        LoggerMessage.Define<string>(LogLevel.Information, default, "Deleted empty directory: {DirectoryPath}");
+
     private readonly ILogger<FileOperationsUtil> _logger;
     private readonly IConfiguration _configuration;
     private readonly IGitUtil _gitUtil;
@@ -109,9 +114,9 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
 
         await _kiotaUtil.Generate(fixedFilePath, "PayPalOpenApiClient", Constants.Library, gitDirectory, cancellationToken)
                         .NoSync();
-        await _openApiFixer.SanitizeGeneratedEnumMembers(Path.Combine(gitDirectory, "src", Constants.Library), cancellationToken).NoSync();
+        await _openApiFixer.SanitizeGeneratedEnumMembers(srcDirectory, cancellationToken).NoSync();
 
-        await BuildAndPush(gitDirectory, cancellationToken)
+        await BuildAndPush(gitDirectory, srcDirectory, cancellationToken)
             .NoSync();
     }
 
@@ -119,18 +124,20 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
     {
         if (Uri.TryCreate(source, UriKind.Absolute, out Uri? uri) && uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase))
         {
-            string[] segments = uri.AbsolutePath.Trim('/')
-                                   .Split('/', StringSplitOptions.RemoveEmptyEntries);
-
-            if (segments.Length >= 2)
+            ReadOnlySpan<char> path = uri.AbsolutePath;
+            Span<Range> segments = stackalloc Range[5];
+            int count = path.Split(segments, '/', StringSplitOptions.RemoveEmptyEntries);
+            if (count >= 2)
             {
-                string gitUrl = $"https://github.com/{segments[0]}/{segments[1]}";
-
-                if (segments.Length >= 5 && segments[2]
-                        .Equals("tree", StringComparison.OrdinalIgnoreCase))
+                string gitUrl = $"https://github.com/{path[segments[0]]}/{path[segments[1]]}";
+                if (count == 5 && path[segments[2]].Equals("tree", StringComparison.OrdinalIgnoreCase))
                 {
-                    string repositorySubdirectory = string.Join(Path.DirectorySeparatorChar, segments.Skip(4));
-                    return (gitUrl, repositorySubdirectory);
+                    ReadOnlySpan<char> directory = path[segments[4]].TrimEnd('/');
+                    if (directory.Contains("//", StringComparison.Ordinal))
+                        return (gitUrl, string.Join(Path.DirectorySeparatorChar, directory.ToString().Split('/', StringSplitOptions.RemoveEmptyEntries)));
+
+                    return (gitUrl, string.Create(directory.Length, directory, static (dest, value) =>
+                        value.Replace(dest, '/', Path.DirectorySeparatorChar)));
                 }
 
                 return (gitUrl, null);
@@ -165,8 +172,7 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
                     try
                     {
                         await _fileUtil.Delete(file, ignoreMissing: true, log: false, cancellationToken);
-                        if (_logger.IsEnabled(LogLevel.Information))
-                            _logger.LogInformation("Deleted file: {FilePath}", file);
+                        _fileDeleted(_logger, file, null);
                     }
                     catch (Exception ex)
                     {
@@ -187,8 +193,7 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
                     if (!System.IO.Directory.EnumerateFileSystemEntries(dir).Any())
                     {
                         await _directoryUtil.Delete(dir, cancellationToken);
-                        if (_logger.IsEnabled(LogLevel.Information))
-                            _logger.LogInformation("Deleted empty directory: {DirectoryPath}", dir);
+                        _directoryDeleted(_logger, dir, null);
                     }
                 }
                 catch (Exception ex)
@@ -216,13 +221,11 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         return root.ValueKind == JsonValueKind.Object && (root.TryGetProperty("openapi"u8, out _) || root.TryGetProperty("swagger"u8, out _));
     }
 
-    private async ValueTask BuildAndPush(string gitDirectory, CancellationToken cancellationToken)
+    private async ValueTask BuildAndPush(string gitDirectory, string srcDirectory, CancellationToken cancellationToken)
     {
-        string projFilePath = Path.Combine(gitDirectory, "src", Constants.Library, $"{Constants.Library}.csproj");
+        string projFilePath = Path.Combine(srcDirectory, Constants.Library + ".csproj");
 
-        await _dotnetUtil.Restore(projFilePath, cancellationToken: cancellationToken);
-
-        bool successful = await _dotnetUtil.Build(projFilePath, true, "Release", false, cancellationToken: cancellationToken);
+        bool successful = await _dotnetUtil.Build(projFilePath, true, "Release", restore: true, cancellationToken: cancellationToken);
 
         if (!successful)
         {
