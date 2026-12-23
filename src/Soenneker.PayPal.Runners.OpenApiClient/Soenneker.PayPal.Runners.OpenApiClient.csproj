@@ -30,6 +30,6 @@
         <PackageReference Include="Soenneker.Kiota.Util" Version="11.0.252" />
         <PackageReference Include="Soenneker.Managers.Runners" Version="11.0.2904" />
         <PackageReference Include="Soenneker.OpenApi.Fixer" Version="11.0.518" />
-        <PackageReference Include="Soenneker.OpenApi.Merger" Version="11.0.371" />
+        <PackageReference Include="Soenneker.OpenApi.Merger" Version="11.0.372" />
     </ItemGroup>
 </Project>
